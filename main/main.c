@@ -4,6 +4,7 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "esp_random.h"
+#include "driver/gpio.h"
 
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -19,10 +20,17 @@ void ble_store_config_init(void);
 
 #define TAG "MOUSE"
 
+#define BUTTON_GPIO          GPIO_NUM_9  /* BOOT button, active low */
+#define BUTTON_POLL_MS       10
+#define BUTTON_DEBOUNCE_MS   30
+#define BUTTON_LONG_PRESS_MS 3000
+
 static bool connected = false;
 static bool encrypted = false;
 static uint16_t conn_hdl = 0;
 static uint16_t input_handle = 0;
+static bool jiggler_on = true;
+static bool bond_reset_pending = false; /* only touched on the NimBLE host task */
 
 /* ---- HID Report Descriptor ---- */
 
@@ -233,8 +241,29 @@ static int devinfo_svc_access(uint16_t conn_handle, uint16_t attr_handle,
 
 static int ble_gap_event_cb(struct ble_gap_event *event, void *arg);
 
+/* Must run with advertising stopped: the controller refuses to drop a peer's
+ * IRK from its resolving list while advertising. */
+static void clear_bonds(void)
+{
+    int rc = 0;
+    for (int i = 0; i <= CONFIG_BT_NIMBLE_MAX_BONDS && rc == 0; i++) {
+        rc = ble_gap_unpair_oldest_peer();
+    }
+    /* ENOENT: no bonded peers left. Otherwise retry on the next advertising start. */
+    bond_reset_pending = (rc != BLE_HS_ENOENT);
+    if (bond_reset_pending) {
+        ESP_LOGE(TAG, "Clearing bonds failed: rc=%d", rc);
+    } else {
+        ESP_LOGI(TAG, "Bonds cleared - any host can pair");
+    }
+}
+
 static void start_advertising(void)
 {
+    if (bond_reset_pending) {
+        clear_bonds();
+    }
+
     ble_uuid16_t hid_uuid = BLE_UUID16_INIT(0x1812);
 
     struct ble_hs_adv_fields fields = {0};
@@ -357,6 +386,31 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
     return 0;
 }
 
+/* ---- Bond Reset (runs on the NimBLE host task) ---- */
+
+static struct ble_npl_event bond_reset_ev;
+
+static void bond_reset_cb(struct ble_npl_event *ev)
+{
+    /* The bonds are cleared by the next start_advertising(), once the link is down */
+    bond_reset_pending = true;
+
+    if (!ble_hs_synced()) {
+        return; /* ble_on_sync() starts advertising */
+    }
+
+    if (connected) {
+        int rc = ble_gap_terminate(conn_hdl, BLE_ERR_REM_USER_CONN_TERM);
+        ESP_LOGI(TAG, "Disconnecting for bond reset: rc=%d", rc);
+        if (rc == 0 || rc == BLE_HS_EALREADY) {
+            return; /* the disconnect event starts advertising */
+        }
+    }
+
+    ble_gap_adv_stop();
+    start_advertising();
+}
+
 /* ---- Human-like Mouse Movement ---- */
 
 static void send_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel)
@@ -380,7 +434,7 @@ static void do_smooth_move(float target_x, float target_y, int steps)
     /* Simulate moving toward a target with acceleration/deceleration (ease-in-out) */
     float cx = 0, cy = 0;
     for (int i = 0; i < steps; i++) {
-        if (!connected) return;
+        if (!connected || !jiggler_on) return;
 
         /* Ease-in-out: slow start, fast middle, slow end */
         float t = (float)(i + 1) / steps;
@@ -409,7 +463,7 @@ static void do_micro_adjust(void)
     /* Small corrections like aiming at a button */
     int n = 3 + (esp_random() % 5);
     for (int i = 0; i < n; i++) {
-        if (!connected) return;
+        if (!connected || !jiggler_on) return;
         int8_t dx = (esp_random() % 7) - 3;
         int8_t dy = (esp_random() % 7) - 3;
         send_report(0, dx, dy, 0);
@@ -422,7 +476,7 @@ static void do_scroll(void)
     int n = 2 + (esp_random() % 5);
     int8_t dir = (esp_random() % 2) ? 1 : -1;
     for (int i = 0; i < n; i++) {
-        if (!connected) return;
+        if (!connected || !jiggler_on) return;
         send_report(0, 0, 0, dir);
         vTaskDelay(pdMS_TO_TICKS(60 + (esp_random() % 100)));
     }
@@ -432,7 +486,7 @@ static void mouse_task(void *pvParameters)
 {
     ESP_LOGI(TAG, "Mouse task started, input_handle=%d", input_handle);
     while (1) {
-        if (connected && input_handle) {
+        if (connected && input_handle && jiggler_on) {
             uint32_t action = esp_random() % 100;
 
             if (action < 45) {
@@ -462,6 +516,55 @@ static void mouse_task(void *pvParameters)
             vTaskDelay(pdMS_TO_TICKS(500));
         }
     }
+}
+
+/* ---- BOOT Button ---- */
+
+static void button_task(void *pvParameters)
+{
+    bool pressed = false;
+    bool long_fired = false;
+    int bounce_ms = 0;
+    int held_ms = 0;
+
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
+
+        /* Accept a new level only after it has been stable for the debounce time */
+        bool level = gpio_get_level(BUTTON_GPIO) == 0;
+        bounce_ms = (level != pressed) ? bounce_ms + BUTTON_POLL_MS : 0;
+        if (bounce_ms >= BUTTON_DEBOUNCE_MS) {
+            bounce_ms = 0;
+            pressed = level;
+            if (pressed) {
+                held_ms = 0;
+                long_fired = false;
+            } else if (!long_fired) {
+                jiggler_on = !jiggler_on;
+                ESP_LOGI(TAG, "Jiggler %s", jiggler_on ? "ON" : "OFF");
+            }
+        } else if (pressed && level && !long_fired) {
+            held_ms += BUTTON_POLL_MS;
+            if (held_ms >= BUTTON_LONG_PRESS_MS) {
+                long_fired = true;
+                ESP_LOGI(TAG, "BOOT button held - clearing all bonds");
+                ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &bond_reset_ev);
+            }
+        }
+    }
+}
+
+static void button_init(void)
+{
+    gpio_config_t cfg = {
+        .pin_bit_mask = 1ULL << BUTTON_GPIO,
+        .mode         = GPIO_MODE_INPUT,
+        .pull_up_en   = GPIO_PULLUP_ENABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&cfg));
+    ble_npl_event_init(&bond_reset_ev, bond_reset_cb, NULL);
+    xTaskCreate(button_task, "button_task", 3072, NULL, 5, NULL);
+    ESP_LOGI(TAG, "BOOT button ready (GPIO9) - press to toggle jiggler");
 }
 
 /* ---- NimBLE Host ---- */
@@ -529,4 +632,5 @@ void app_main(void)
 
     nimble_port_freertos_init(nimble_host_task);
     xTaskCreate(mouse_task, "mouse_task", 4096, NULL, 5, NULL);
+    button_init();
 }

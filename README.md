@@ -9,6 +9,7 @@ BLE mouse jiggler using ESP32-C6. Simulates human-like cursor movements and scro
 - Random scrolling and micro-adjustments
 - Subtle hand jitter for realistic behavior
 - Auto-reconnect after reboot (bonding data persisted in NVS)
+- BOOT button to pause the jiggler or pair with a different computer
 - No driver or software needed on the host
 
 ## Requirements
@@ -34,6 +35,13 @@ Replace `/dev/cu.usbmodem2101` with your serial port.
 4. The cursor will start moving on its own
 
 After the initial pairing, the device reconnects automatically on reboot.
+
+### BOOT button
+
+- **Short press** — toggle the jiggler on/off (Bluetooth stays connected; always on after a reboot)
+- **Hold for 3 seconds** — clear all pairings, disconnect, and accept any computer
+
+Once paired, the device only accepts that computer. To switch to another one, hold the button for 3 seconds and connect from the new computer. Remove **ESP32-C6 Mouse** from the old computer's Bluetooth settings so it does not try to reconnect.
 
 ## How It Works
 
